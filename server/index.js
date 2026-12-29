@@ -4,6 +4,7 @@ import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
+import { MongoClient } from "mongodb";
 import { fileURLToPath } from "url";
 
 dotenv.config();
@@ -28,7 +29,38 @@ const DEFAULT_DB = {
   },
 };
 
-function readDB() {
+let mongoStore = null;
+
+async function initMongo() {
+  const uri = process.env.MONGODB_URI;
+  if (!uri) return;
+  try {
+    const client = new MongoClient(uri);
+    await client.connect();
+    mongoStore = client.db("finsoft").collection("state");
+    console.log("Connected to MongoDB Atlas persistent storage");
+  } catch (err) {
+    console.error("MongoDB connection fallback to local JSON:", err.message);
+  }
+}
+
+async function readDB() {
+  if (mongoStore) {
+    try {
+      const doc = await mongoStore.findOne({ _id: "main" });
+      if (!doc) {
+        await mongoStore.insertOne({ _id: "main", ...DEFAULT_DB });
+        return { ...DEFAULT_DB };
+      }
+      return {
+        leads: Array.isArray(doc.leads) ? doc.leads : [],
+        views: Array.isArray(doc.views) ? doc.views : [],
+        catalog: doc.catalog || null,
+        taxRules: doc.taxRules || DEFAULT_DB.taxRules,
+      };
+    } catch {}
+  }
+
   try {
     if (!fs.existsSync(DB_FILE)) {
       fs.writeFileSync(DB_FILE, JSON.stringify(DEFAULT_DB, null, 2));
@@ -46,15 +78,25 @@ function readDB() {
   }
 }
 
-function writeDB(data) {
+async function writeDB(data) {
+  if (mongoStore) {
+    try {
+      await mongoStore.updateOne(
+        { _id: "main" },
+        { $set: data },
+        { upsert: true },
+      );
+      return;
+    } catch (err) {
+      console.error("MongoDB write error:", err.message);
+    }
+  }
   try {
     fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
-  } catch (err) {
-    console.error("DB write error:", err);
-  }
+  } catch {}
 }
-
 const VALID_TOKENS = new Set([
+  process.env.ADMIN_PASSWORD || "password",
   "password",
   "admin123",
   "finsoft2026",
@@ -69,10 +111,11 @@ function requireAdmin(req, res, next) {
   }
   next();
 }
+
 async function sendLeadEmailNotification(lead) {
-  const user = process.env.SMTP_USER || process.env.EMAIL_USER;
-  const pass = process.env.SMTP_PASS || process.env.EMAIL_PASS;
-  const to = process.env.NOTIFY_EMAIL || user;
+  const user = process.env.EMAIL_USER || process.env.SMTP_USER;
+  const pass = process.env.EMAIL_PASS || process.env.SMTP_PASS;
+  const to = process.env.RECEIVER_EMAIL || process.env.NOTIFY_EMAIL || user;
   if (!user || !pass) return;
 
   try {
@@ -93,11 +136,15 @@ async function sendLeadEmailNotification(lead) {
 }
 
 app.get("/api/health", (_req, res) => {
-  res.json({ status: "ok", service: "FinSoft Enterprise API" });
+  res.json({
+    status: "ok",
+    service: "FinSoft Enterprise API",
+    storage: mongoStore ? "mongodb-atlas" : "local-json",
+  });
 });
 
 app.post("/api/leads", async (req, res) => {
-  const db = readDB();
+  const db = await readDB();
   const body = req.body || {};
 
   const lead = {
@@ -119,47 +166,47 @@ app.post("/api/leads", async (req, res) => {
   };
 
   db.leads = [lead, ...db.leads];
-  writeDB(db);
+  await writeDB(db);
   sendLeadEmailNotification(lead);
   res.status(201).json({ success: true, lead });
 });
-
-app.get("/api/admin/leads", requireAdmin, (_req, res) => {
-  const db = readDB();
+app.get("/api/admin/leads", requireAdmin, async (_req, res) => {
+  const db = await readDB();
   res.json({ leads: db.leads });
 });
 
-app.patch("/api/admin/leads/:id", requireAdmin, (req, res) => {
-  const db = readDB();
+app.patch("/api/admin/leads/:id", requireAdmin, async (req, res) => {
+  const db = await readDB();
   const { id } = req.params;
   const patch = req.body || {};
 
   db.leads = db.leads.map((l) => (l._id === id ? { ...l, ...patch } : l));
-  writeDB(db);
+  await writeDB(db);
   res.json({ success: true });
 });
 
-app.delete("/api/admin/leads/:id", requireAdmin, (req, res) => {
-  const db = readDB();
+app.delete("/api/admin/leads/:id", requireAdmin, async (req, res) => {
+  const db = await readDB();
   db.leads = db.leads.filter((l) => l._id !== req.params.id);
-  writeDB(db);
+  await writeDB(db);
   res.json({ success: true });
 });
-app.get("/api/catalog", (_req, res) => {
-  const db = readDB();
+
+app.get("/api/catalog", async (_req, res) => {
+  const db = await readDB();
   if (!db.catalog) return res.status(204).end();
   res.json(db.catalog);
 });
 
-app.put("/api/admin/catalog", requireAdmin, (req, res) => {
-  const db = readDB();
+app.put("/api/admin/catalog", requireAdmin, async (req, res) => {
+  const db = await readDB();
   db.catalog = req.body;
-  writeDB(db);
+  await writeDB(db);
   res.json({ success: true, catalog: db.catalog });
 });
 
-app.post("/api/views", (req, res) => {
-  const db = readDB();
+app.post("/api/views", async (req, res) => {
+  const db = await readDB();
   const entry = {
     id: req.body?.id || `${Date.now()}`,
     path: req.body?.path || "/",
@@ -171,30 +218,34 @@ app.post("/api/views", (req, res) => {
     timestamp: req.body?.timestamp || new Date().toISOString(),
   };
   db.views = [entry, ...db.views].slice(0, 500);
-  writeDB(db);
+  await writeDB(db);
   res.status(201).json({ success: true });
 });
 
-app.get("/api/admin/views", requireAdmin, (_req, res) => {
-  const db = readDB();
+app.get("/api/admin/views", requireAdmin, async (_req, res) => {
+  const db = await readDB();
   res.json({ views: db.views });
 });
 
-app.get("/api/tax-rules", (_req, res) => {
-  const db = readDB();
+app.get("/api/tax-rules", async (_req, res) => {
+  const db = await readDB();
   res.json(db.taxRules);
 });
 
-app.put("/api/admin/tax-rules", requireAdmin, (req, res) => {
-  const db = readDB();
+app.put("/api/admin/tax-rules", requireAdmin, async (req, res) => {
+  const db = await readDB();
   db.taxRules = {
     US: { ...db.taxRules.US, ...(req.body?.US || {}) },
     CA: { ...db.taxRules.CA, ...(req.body?.CA || {}) },
   };
-  writeDB(db);
+  await writeDB(db);
   res.json({ success: true, taxRules: db.taxRules });
 });
 
-app.listen(PORT, () => {
-  console.log(`FinSoft Enterprise Backend running on http://localhost:${PORT}`);
+initMongo().then(() => {
+  app.listen(PORT, () => {
+    console.log(
+      `FinSoft Enterprise Backend running on http://localhost:${PORT}`,
+    );
+  });
 });
